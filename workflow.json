@@ -1,0 +1,336 @@
+{
+  "name": "n8n-hubspot-support-tier-entitlement-sla-enforcer",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "node_sla_schedule_trigger",
+      "name": "Every 15m Ticket SLA Sweep Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1400,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-sla-enforcer",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node_sla_webhook_trigger",
+      "name": "On-Demand SLA Enforcement Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1400,
+        480
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "YOUR_WEBHOOK_HEADER_AUTH_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawInput = $input.first()?.json || {};\nconst body = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : {};\n\nlet env = {};\ntry {\n  env = $env || {};\n} catch (_e) {\n  throw new Error('Environment variable access is blocked in Code nodes (N8N_BLOCK_ENV_ACCESS_IN_NODE). Enable $env access to run this workflow.');\n}\n\nconst parseBool = (val, fallback) => {\n  if (val === undefined || val === null || String(val).trim() === '') return fallback;\n  if (typeof val === 'boolean') return val;\n  const s = String(val).trim().toLowerCase();\n  if (['true', '1', 'yes', 'y'].includes(s)) return true;\n  if (['false', '0', 'no', 'n'].includes(s)) return false;\n  return fallback;\n};\n\nconst parseNum = (val, fallback, minVal, maxVal) => {\n  if (val === undefined || val === null || String(val).trim() === '') return fallback;\n  const n = Number(val);\n  if (!Number.isFinite(n)) return fallback;\n  return Math.min(maxVal, Math.max(minVal, n));\n};\n\nconst isPlaceholder = (v) => !v || String(v).trim() === '' || String(v).trim().startsWith('YOUR_');\nconst pick = (bKey, eKey) => (body[bKey] !== undefined ? body[bKey] : env[eKey]);\n\nconst hubspotToken = String(env.HUBSPOT_ACCESS_TOKEN || '').trim();\nif (isPlaceholder(hubspotToken)) {\n  throw new Error('Missing required HUBSPOT_ACCESS_TOKEN environment variable.');\n}\n\n// SANDBOX_MODE defaults to true; webhook requests can only force sandbox ON, never OFF.\nconst sandboxMode = parseBool(env.SANDBOX_MODE, true) || parseBool(body.sandbox_mode, false);\nconst lookbackHours = parseNum(pick('lookback_hours', 'TICKET_LOOKBACK_HOURS'), 48, 1, 720);\nconst defaultTier = String(env.DEFAULT_SUPPORT_TIER || 'BRONZE').trim().toUpperCase();\n\nconst slaMatrix = {\n  ENTERPRISE: {\n    first_response_minutes: parseNum(env.SLA_ENTERPRISE_FIRST_RESPONSE_MINS, 15, 1, 10080),\n    resolution_hours: parseNum(env.SLA_ENTERPRISE_RESOLUTION_HRS, 4, 0.25, 720),\n    default_priority: 'URGENT',\n    escalation_path: String(env.ESCALATION_PATH_ENTERPRISE || 'P1_VP_ENGINEERING_AND_CSM').trim()\n  },\n  GOLD: {\n    first_response_minutes: parseNum(env.SLA_GOLD_FIRST_RESPONSE_MINS, 60, 1, 10080),\n    resolution_hours: parseNum(env.SLA_GOLD_RESOLUTION_HRS, 12, 0.5, 720),\n    default_priority: 'HIGH',\n    escalation_path: String(env.ESCALATION_PATH_GOLD || 'P2_SUPPORT_LEAD_AND_CSM').trim()\n  },\n  SILVER: {\n    first_response_minutes: parseNum(env.SLA_SILVER_FIRST_RESPONSE_MINS, 240, 1, 10080),\n    resolution_hours: parseNum(env.SLA_SILVER_RESOLUTION_HRS, 24, 1, 720),\n    default_priority: 'MEDIUM',\n    escalation_path: String(env.ESCALATION_PATH_SILVER || 'SUPPORT_QUEUE_TIER2').trim()\n  },\n  BRONZE: {\n    first_response_minutes: parseNum(env.SLA_BRONZE_FIRST_RESPONSE_MINS, 1440, 1, 10080),\n    resolution_hours: parseNum(env.SLA_BRONZE_RESOLUTION_HRS, 72, 1, 720),\n    default_priority: 'LOW',\n    escalation_path: String(env.ESCALATION_PATH_BRONZE || 'STANDARD_SUPPORT_QUEUE').trim()\n  }\n};\n\nconst slackEnabled = parseBool(env.SLACK_ENABLED, false);\nconst alertOnlyExceptions = parseBool(env.ALERT_ONLY_EXCEPTIONS, true);\nconst slackWebhookUrl = String(env.SLACK_WEBHOOK_URL || '').trim();\nif (!sandboxMode && slackEnabled && isPlaceholder(slackWebhookUrl)) {\n  throw new Error('SLACK_ENABLED is true and SANDBOX_MODE is false, but SLACK_WEBHOOK_URL is missing.');\n}\n\nconst nowMs = Date.now();\nconst cutoffMs = nowMs - lookbackHours * 60 * 60 * 1000;\nconst rawRunId = String(body.run_id || `sla_${new Date(nowMs).toISOString().replace(/[:.]/g, '-')}`);\nconst runId = rawRunId.replace(/[^\\w.-]/g, '').slice(0, 64) || `sla_${nowMs}`;\nconst explicitTicketId = String(body.ticket_id || '').replace(/[^\\d]/g, '');\n\nreturn [\n  {\n    json: {\n      run_id: runId,\n      generated_at: new Date(nowMs).toISOString(),\n      now_ms: nowMs,\n      cutoff_ms: Math.floor(cutoffMs),\n      lookback_hours: lookbackHours,\n      sandbox_mode: sandboxMode,\n      mode_label: sandboxMode ? 'SANDBOX_MODE' : 'LIVE_ENFORCEMENT_MODE',\n      explicit_ticket_id: explicitTicketId,\n      default_support_tier: slaMatrix[defaultTier] ? defaultTier : 'BRONZE',\n      tier_prop: String(env.HUBSPOT_SUPPORT_TIER_PROPERTY || 'support_tier').trim(),\n      sla_tier_applied_prop: String(env.HUBSPOT_SLA_TIER_APPLIED_PROPERTY || 'enforced_sla_tier').trim(),\n      response_due_prop: String(env.HUBSPOT_RESPONSE_DUE_PROPERTY || 'sla_first_response_due_at').trim(),\n      resolution_due_prop: String(env.HUBSPOT_RESOLUTION_DUE_PROPERTY || 'sla_resolution_due_at').trim(),\n      escalation_path_prop: String(env.HUBSPOT_ESCALATION_PATH_PROPERTY || 'sla_escalation_path').trim(),\n      escalation_flag_prop: String(env.HUBSPOT_ESCALATION_FLAG_PROPERTY || 'sla_escalation_triggered').trim(),\n      sla_matrix: slaMatrix,\n      hubspot_page_limit: parseNum(env.HUBSPOT_PAGE_LIMIT, 100, 1, 100),\n      hubspot_max_pages: parseNum(env.HUBSPOT_MAX_PAGES, 15, 1, 200),\n      retry_max_attempts: parseNum(env.RETRY_MAX_ATTEMPTS, 3, 1, 8),\n      retry_base_delay_ms: parseNum(env.RETRY_BASE_DELAY_MS, 1500, 250, 15000),\n      slack_enabled: slackEnabled,\n      alert_only_exceptions: alertOnlyExceptions,\n      should_post_slack: !sandboxMode && slackEnabled && !isPlaceholder(slackWebhookUrl)\n    }\n  }\n];\n"
+      },
+      "id": "node_sla_load_config",
+      "name": "Load & Validate SLA Policy Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1120,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Trigger & SLA Tier Policy Matrix\nRuns every 15 minutes or on-demand via authenticated webhook (`ticket_id` optional). Defines Bronze/Silver/Gold/Enterprise response timers, resolution deadlines, priority mappings, and escalation paths while defaulting `SANDBOX_MODE=true`.",
+        "height": 210,
+        "width": 400,
+        "color": 4
+      },
+      "id": "sticky_sla_stage_1",
+      "name": "Sticky: Stage 1 - Trigger & Policy Matrix",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1220,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $input.first().json;\nconst env = $env || {};\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nfunction parseJsonSafe(raw) {\n  if (!raw) return {};\n  if (typeof raw === 'object') return raw;\n  try { return JSON.parse(String(raw)); } catch (_e) { return {}; }\n}\n\nasync function hsCall(method, url, payload, maxAttempts, baseDelayMs) {\n  let lastErr;\n  for (let attempt = 1; attempt <= maxAttempts; attempt++) {\n    try {\n      const headers = {\n        Authorization: `Bearer ${String(env.HUBSPOT_ACCESS_TOKEN || '').trim()}`,\n        'Content-Type': 'application/json',\n        Accept: 'application/json'\n      };\n      if (httpRequest) {\n        return parseJsonSafe(await httpRequest({ method, url, headers, body: payload, json: true }));\n      }\n      if (typeof fetch === 'function') {\n        const res = await fetch(url, {\n          method,\n          headers,\n          body: payload ? JSON.stringify(payload) : undefined\n        });\n        if (!res.ok) {\n          const err = new Error(`HTTP ${res.status} from ${url}`);\n          err.statusCode = res.status;\n          throw err;\n        }\n        return parseJsonSafe(await res.text());\n      }\n      throw new Error('No HTTP client available in Code node execution context.');\n    } catch (err) {\n      lastErr = err;\n      const status = Number(err?.statusCode || err?.httpCode || err?.response?.status || err?.response?.statusCode || 0);\n      if ((status === 429 || status >= 500 || status === 0) && attempt < maxAttempts) {\n        await sleep(baseDelayMs * Math.pow(2, attempt - 1));\n        continue;\n      }\n      throw err;\n    }\n  }\n  throw lastErr || new Error('HubSpot API call failed');\n}\n\nconst ticketProps = Array.from(new Set([\n  'subject', 'content', 'hs_pipeline_stage', 'hs_ticket_priority', 'hs_ticket_category',\n  'createdate', 'hs_lastmodifieddate', 'hs_is_closed', 'hs_object_id',\n  cfg.sla_tier_applied_prop, cfg.response_due_prop, cfg.resolution_due_prop,\n  cfg.escalation_path_prop, cfg.escalation_flag_prop\n]));\n\nconst tickets = [];\nlet pagesFetched = 0;\nlet truncated = false;\n\nif (cfg.explicit_ticket_id) {\n  const resp = await hsCall(\n    'POST',\n    'https://api.hubapi.com/crm/v3/objects/tickets/batch/read',\n    { properties: ticketProps, inputs: [{ id: cfg.explicit_ticket_id }] },\n    cfg.retry_max_attempts,\n    cfg.retry_base_delay_ms\n  );\n  if (Array.isArray(resp?.results)) tickets.push(...resp.results);\n  pagesFetched = 1;\n} else {\n  let after = null;\n  while (pagesFetched < cfg.hubspot_max_pages) {\n    const searchBody = {\n      filterGroups: [\n        {\n          filters: [\n            { propertyName: 'hs_lastmodifieddate', operator: 'GTE', value: String(cfg.cutoff_ms) }\n          ]\n        }\n      ],\n      properties: ticketProps,\n      limit: cfg.hubspot_page_limit\n    };\n    if (after) searchBody.after = after;\n    const resp = await hsCall('POST', 'https://api.hubapi.com/crm/v3/objects/tickets/search', searchBody, cfg.retry_max_attempts, cfg.retry_base_delay_ms);\n    const batch = Array.isArray(resp?.results) ? resp.results : [];\n    tickets.push(...batch);\n    pagesFetched += 1;\n    const nextAfter = resp?.paging?.next?.after || null;\n    if (!nextAfter) { after = null; break; }\n    after = nextAfter;\n    await sleep(250);\n  }\n  if (after) truncated = true;\n}\n\nconst ticketIds = tickets.map((t) => String(t.id || t.properties?.hs_object_id || '')).filter(Boolean);\n\n// Batch-read associated companies to inspect contract entitlement tiers\nconst ticketToCompanyIds = new Map();\nconst allCompanyIds = new Set();\nfor (let i = 0; i < ticketIds.length; i += 100) {\n  const sliceIds = ticketIds.slice(i, i + 100);\n  const assocResp = await hsCall(\n    'POST',\n    'https://api.hubapi.com/crm/v4/associations/tickets/companies/batch/read',\n    { inputs: sliceIds.map((id) => ({ id })) },\n    cfg.retry_max_attempts,\n    cfg.retry_base_delay_ms\n  );\n  for (const row of (Array.isArray(assocResp?.results) ? assocResp.results : [])) {\n    const tid = String(row?.from?.id || '');\n    const cids = (Array.isArray(row?.to) ? row.to : []).map((c) => String(c?.toObjectId || c?.id || '')).filter(Boolean);\n    if (tid && cids.length > 0) {\n      ticketToCompanyIds.set(tid, cids);\n      cids.forEach((c) => allCompanyIds.add(c));\n    }\n  }\n  if (i + 100 < ticketIds.length) await sleep(250);\n}\n\nconst companiesById = new Map();\nconst companyIdArr = Array.from(allCompanyIds);\nconst companyProps = Array.from(new Set(['name', 'domain', 'annualrevenue', cfg.tier_prop]));\nfor (let i = 0; i < companyIdArr.length; i += 100) {\n  const sliceCos = companyIdArr.slice(i, i + 100);\n  const coResp = await hsCall(\n    'POST',\n    'https://api.hubapi.com/crm/v3/objects/companies/batch/read',\n    { properties: companyProps, inputs: sliceCos.map((id) => ({ id })) },\n    cfg.retry_max_attempts,\n    cfg.retry_base_delay_ms\n  );\n  for (const co of (Array.isArray(coResp?.results) ? coResp.results : [])) {\n    const cid = String(co.id || co.properties?.hs_object_id || '');\n    if (cid) companiesById.set(cid, co.properties || {});\n  }\n  if (i + 100 < companyIdArr.length) await sleep(250);\n}\n\nreturn [\n  {\n    json: {\n      ...cfg,\n      hubspot_pages_fetched: pagesFetched,\n      hubspot_truncated: truncated,\n      tickets_raw: tickets.map((t) => {\n        const tid = String(t.id || t.properties?.hs_object_id || '');\n        return {\n          ticket_id: tid,\n          properties: t.properties || {},\n          company_ids: ticketToCompanyIds.get(tid) || []\n        };\n      }),\n      companies_by_id: Object.fromEntries(companiesById.entries())\n    }\n  }\n];\n"
+      },
+      "id": "node_sla_fetch_tickets",
+      "name": "Fetch Recent Tickets & Company Entitlements",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -800,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $input.first().json;\n\nconst tierRank = {\n  BRONZE: 1,\n  SILVER: 2,\n  GOLD: 3,\n  ENTERPRISE: 4\n};\n\nconst priorityRank = {\n  LOW: 1,\n  MEDIUM: 2,\n  HIGH: 3,\n  URGENT: 4\n};\n\nconst normalizeTier = (raw) => {\n  const s = String(raw || '').trim().toUpperCase();\n  if (s.includes('ENTERPRISE') || s === 'ENT') return 'ENTERPRISE';\n  if (s.includes('GOLD')) return 'GOLD';\n  if (s.includes('SILVER')) return 'SILVER';\n  if (s.includes('BRONZE')) return 'BRONZE';\n  return null;\n};\n\nconst normalizePriority = (raw) => {\n  const s = String(raw || '').trim().toUpperCase();\n  if (['URGENT', 'CRITICAL', 'P1'].includes(s)) return 'URGENT';\n  if (['HIGH', 'P2'].includes(s)) return 'HIGH';\n  if (['MEDIUM', 'NORMAL', 'P3'].includes(s)) return 'MEDIUM';\n  if (['LOW', 'P4'].includes(s)) return 'LOW';\n  return 'MEDIUM';\n};\n\nconst parseTs = (raw) => {\n  if (raw === undefined || raw === null || raw === '') return NaN;\n  const n = Number(raw);\n  if (Number.isFinite(n) && n > 0) return n;\n  return Date.parse(String(raw));\n};\n\nconst ticketsRaw = Array.isArray(ctx.tickets_raw) ? ctx.tickets_raw : [];\nconst companiesById = ctx.companies_by_id || {};\nconst slaMatrix = ctx.sla_matrix || {};\nconst nowMs = Number(ctx.now_ms || Date.now());\n\nconst enforcementPlans = [];\nconst skippedClosed = [];\n\nfor (const item of ticketsRaw) {\n  const p = item.properties || {};\n  const tid = String(item.ticket_id || '');\n  const isClosed = String(p.hs_is_closed || '').toLowerCase() === 'true';\n  const subject = String(p.subject || '').trim() || `Ticket_${tid}`;\n\n  if (isClosed && !ctx.explicit_ticket_id) {\n    skippedClosed.push({ ticket_id: tid, subject, reason: 'TICKET_CLOSED' });\n    continue;\n  }\n\n  // Highest entitlement tier across associated companies\n  let resolvedTier = null;\n  let resolvedCompanyName = 'Unassigned Company';\n  for (const cid of (item.company_ids || [])) {\n    const co = companiesById[String(cid)];\n    if (!co) continue;\n    if (resolvedCompanyName === 'Unassigned Company' && co.name) {\n      resolvedCompanyName = String(co.name).trim();\n    }\n    const candidateTier = normalizeTier(co[ctx.tier_prop]);\n    if (candidateTier && (!resolvedTier || tierRank[candidateTier] > tierRank[resolvedTier])) {\n      resolvedTier = candidateTier;\n    }\n  }\n\n  const finalTier = resolvedTier || ctx.default_support_tier || 'BRONZE';\n  const policy = slaMatrix[finalTier] || slaMatrix.BRONZE;\n\n  const createdMs = parseTs(p.createdate);\n  const anchorMs = Number.isFinite(createdMs) ? createdMs : nowMs;\n  const responseDueMs = anchorMs + Number(policy.first_response_minutes) * 60 * 1000;\n  const resolutionDueMs = anchorMs + Number(policy.resolution_hours) * 3600 * 1000;\n\n  const currentPriority = normalizePriority(p.hs_ticket_priority);\n  const targetPriority = normalizePriority(policy.default_priority);\n  const isResponseOverdue = nowMs > responseDueMs;\n  const isResolutionOverdue = nowMs > resolutionDueMs;\n\n  // Elevate priority if SLA breach risk / overdue timer exists or target tier requires higher priority\n  let effectivePriority = currentPriority;\n  if (priorityRank[targetPriority] > priorityRank[effectivePriority]) {\n    effectivePriority = targetPriority;\n  }\n  if (isResolutionOverdue && (finalTier === 'ENTERPRISE' || finalTier === 'GOLD')) {\n    effectivePriority = 'URGENT';\n  } else if (isResponseOverdue && priorityRank[effectivePriority] < priorityRank.HIGH) {\n    effectivePriority = 'HIGH';\n  }\n\n  const escalationRequired = isResponseOverdue || isResolutionOverdue || finalTier === 'ENTERPRISE';\n  const escalationPath = isResolutionOverdue\n    ? `${policy.escalation_path}_BREACH_ESCALATION`\n    : policy.escalation_path;\n\n  const desiredProps = {\n    hs_ticket_priority: effectivePriority,\n    [ctx.sla_tier_applied_prop]: finalTier,\n    [ctx.response_due_prop]: new Date(responseDueMs).toISOString(),\n    [ctx.resolution_due_prop]: new Date(resolutionDueMs).toISOString(),\n    [ctx.escalation_path_prop]: escalationPath,\n    [ctx.escalation_flag_prop]: escalationRequired ? 'true' : 'false'\n  };\n\n  const needsUpdate = Object.entries(desiredProps).some(([k, v]) => String(p[k] ?? '') !== String(v));\n\n  enforcementPlans.push({\n    ticket_id: tid,\n    subject,\n    company_name: resolvedCompanyName,\n    entitlement_tier: finalTier,\n    sla_policy: {\n      first_response_minutes: policy.first_response_minutes,\n      resolution_hours: policy.resolution_hours,\n      response_due_iso: new Date(responseDueMs).toISOString(),\n      resolution_due_iso: new Date(resolutionDueMs).toISOString(),\n      response_overdue: isResponseOverdue,\n      resolution_overdue: isResolutionOverdue\n    },\n    priority_transition: {\n      previous_priority: currentPriority,\n      effective_priority: effectivePriority,\n      changed: currentPriority !== effectivePriority\n    },\n    escalation: {\n      required: escalationRequired,\n      path: escalationPath\n    },\n    needs_hubspot_update: needsUpdate,\n    desired_properties: desiredProps\n  });\n}\n\nconst { tickets_raw, companies_by_id, sla_matrix, ...slimCtx } = ctx;\n\nreturn [\n  {\n    json: {\n      ...slimCtx,\n      evaluated_count: enforcementPlans.length,\n      skipped_closed_count: skippedClosed.length,\n      enforcement_plans: enforcementPlans\n    }\n  }\n];\n"
+      },
+      "id": "node_sla_evaluate_tiers",
+      "name": "Cross-Reference Contract SLA & Timers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Entitlement Matching & SLA Timer Engine\nResolves contract tier (Bronze/Silver/Gold/Enterprise) from associated HubSpot companies, computes response and resolution deadlines, elevates ticket priority on tier or SLA breach risk, and sets escalation paths.",
+        "height": 210,
+        "width": 420,
+        "color": 5
+      },
+      "id": "sticky_sla_stage_2",
+      "name": "Sticky: Stage 2 - SLA & Priority Rules",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -760,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst env = $env || {};\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nfunction parseJsonSafe(raw) {\n  if (!raw) return {};\n  if (typeof raw === 'object') return raw;\n  try { return JSON.parse(String(raw)); } catch (_e) { return {}; }\n}\n\nasync function hsPatch(ticketId, props, maxAttempts, baseDelayMs) {\n  let lastErr;\n  const url = `https://api.hubapi.com/crm/v3/objects/tickets/${encodeURIComponent(ticketId)}`;\n  for (let attempt = 1; attempt <= maxAttempts; attempt++) {\n    try {\n      const headers = {\n        Authorization: `Bearer ${String(env.HUBSPOT_ACCESS_TOKEN || '').trim()}`,\n        'Content-Type': 'application/json',\n        Accept: 'application/json'\n      };\n      if (httpRequest) {\n        return parseJsonSafe(await httpRequest({ method: 'PATCH', url, headers, body: { properties: props }, json: true }));\n      }\n      if (typeof fetch === 'function') {\n        const res = await fetch(url, {\n          method: 'PATCH',\n          headers,\n          body: JSON.stringify({ properties: props })\n        });\n        if (!res.ok) {\n          const err = new Error(`HTTP ${res.status} from ${url}`);\n          err.statusCode = res.status;\n          throw err;\n        }\n        return parseJsonSafe(await res.text());\n      }\n      throw new Error('No HTTP client available in Code node execution context.');\n    } catch (err) {\n      lastErr = err;\n      const status = Number(err?.statusCode || err?.httpCode || err?.response?.status || err?.response?.statusCode || 0);\n      if ((status === 429 || status >= 500 || status === 0) && attempt < maxAttempts) {\n        await sleep(baseDelayMs * Math.pow(2, attempt - 1));\n        continue;\n      }\n      throw err;\n    }\n  }\n  throw lastErr || new Error('HubSpot ticket PATCH failed');\n}\n\nconst plans = Array.isArray(data.enforcement_plans) ? data.enforcement_plans : [];\nconst sandbox = Boolean(data.sandbox_mode);\n\nconst updatedLive = [];\nconst dryRunPlans = [];\nconst unchangedTickets = [];\nconst errors = [];\n\nfor (const plan of plans) {\n  if (!plan.needs_hubspot_update) {\n    unchangedTickets.push({ ticket_id: plan.ticket_id, subject: plan.subject, entitlement_tier: plan.entitlement_tier });\n    continue;\n  }\n\n  if (sandbox) {\n    dryRunPlans.push(plan);\n    continue;\n  }\n\n  try {\n    await hsPatch(plan.ticket_id, plan.desired_properties, data.retry_max_attempts, data.retry_base_delay_ms);\n    updatedLive.push({\n      ticket_id: plan.ticket_id,\n      subject: plan.subject,\n      company_name: plan.company_name,\n      entitlement_tier: plan.entitlement_tier,\n      effective_priority: plan.priority_transition.effective_priority,\n      escalation_path: plan.escalation.path\n    });\n    await sleep(200);\n  } catch (err) {\n    errors.push(`Failed enforcing SLA on ticket ${plan.ticket_id} (${plan.subject}): ${String(err?.message || err).slice(0, 260)}`);\n  }\n}\n\nconst escalationsCount = plans.filter((p) => p.escalation?.required).length;\nconst shouldNotifySlack = Boolean(data.should_post_slack) && (!data.alert_only_exceptions || errors.length > 0 || escalationsCount > 0);\n\nreturn [\n  {\n    json: {\n      run_id: data.run_id,\n      generated_at: data.generated_at,\n      sandbox_mode: sandbox,\n      mode: data.mode_label,\n      status: errors.length > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED',\n      counts: {\n        evaluated_tickets: plans.length,\n        skipped_closed_tickets: data.skipped_closed_count,\n        updated_live: updatedLive.length,\n        dry_run_plans: dryRunPlans.length,\n        unchanged_tickets: unchangedTickets.length,\n        escalations_flagged: escalationsCount,\n        total_errors: errors.length\n      },\n      updated_live: updatedLive,\n      dry_run_plans: dryRunPlans,\n      errors,\n      should_notify_slack: shouldNotifySlack\n    }\n  }\n];\n"
+      },
+      "id": "node_sla_apply_updates",
+      "name": "Enforce SLA Properties & Escalation State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -180,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond_sla_slack",
+              "leftValue": "={{ $json.should_notify_slack }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node_sla_if_slack",
+      "name": "Should Post SLA Escalation Digest?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        100,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const report = $input.first().json;\nconst env = $env || {};\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst webhookUrl = String(env.SLACK_WEBHOOK_URL || '').trim();\n\nconst text = [\n  `*Support Tier SLA Enforcer* (${report.run_id})`,\n  `Status: *${report.status}* | Mode: *${report.mode}*`,\n  `Evaluated: *${report.counts.evaluated_tickets}* | Updated: *${report.counts.updated_live}* | Escalations Flagged: *${report.counts.escalations_flagged}* | Errors: *${report.counts.total_errors}*`\n].join('\\n').slice(0, 2900);\n\nif (httpRequest) {\n  await httpRequest({ method: 'POST', url: webhookUrl, headers: { 'Content-Type': 'application/json' }, body: { text }, json: true });\n} else if (typeof fetch === 'function') {\n  const res = await fetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });\n  if (!res.ok) throw new Error(`Slack webhook returned HTTP ${res.status}`);\n}\n\nreturn [{ json: { ...report, slack_posted: true } }];\n"
+      },
+      "id": "node_sla_post_slack",
+      "name": "Post Slack SLA Escalation Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const report = $input.first().json;\nreturn [{ json: { ...report, slack_posted: false } }];\n"
+      },
+      "id": "node_sla_skip_slack",
+      "name": "Skip Slack Digest (Sandbox or Quiet)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        460
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "node_sla_finalize",
+      "name": "Finalize SLA Enforcement Summary",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        660,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Live Ticket Updates & Escalation Digest\nIn `SANDBOX_MODE=true`, returns `dry_run_plans` without mutating HubSpot tickets or posting to Slack. In live mode, patches ticket priority, SLA deadlines, and escalation properties with retry/backoff.",
+        "height": 210,
+        "width": 420,
+        "color": 6
+      },
+      "id": "sticky_sla_stage_3",
+      "name": "Sticky: Stage 3 - Apply & Notify",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        200,
+        20
+      ]
+    }
+  ],
+  "connections": {
+    "Every 15m Ticket SLA Sweep Schedule": {
+      "main": [
+        [
+          {
+            "node": "Load & Validate SLA Policy Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On-Demand SLA Enforcement Webhook": {
+      "main": [
+        [
+          {
+            "node": "Load & Validate SLA Policy Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load & Validate SLA Policy Config": {
+      "main": [
+        [
+          {
+            "node": "Fetch Recent Tickets & Company Entitlements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Recent Tickets & Company Entitlements": {
+      "main": [
+        [
+          {
+            "node": "Cross-Reference Contract SLA & Timers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cross-Reference Contract SLA & Timers": {
+      "main": [
+        [
+          {
+            "node": "Enforce SLA Properties & Escalation State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enforce SLA Properties & Escalation State": {
+      "main": [
+        [
+          {
+            "node": "Should Post SLA Escalation Digest?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Post SLA Escalation Digest?": {
+      "main": [
+        [
+          {
+            "node": "Post Slack SLA Escalation Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Slack Digest (Sandbox or Quiet)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Slack SLA Escalation Digest": {
+      "main": [
+        [
+          {
+            "node": "Finalize SLA Enforcement Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip Slack Digest (Sandbox or Quiet)": {
+      "main": [
+        [
+          {
+            "node": "Finalize SLA Enforcement Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "timezone": "UTC"
+  },
+  "pinData": {},
+  "tags": []
+}
